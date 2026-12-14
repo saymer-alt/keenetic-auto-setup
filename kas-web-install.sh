@@ -71,7 +71,26 @@ EOF
     [ "$_oiv_version_count" -eq 1 ] || return 1
     [ "$_oiv_state_count" -eq 1 ] || return 1
     [ "$_oiv_package" = "$_oiv_name" ] || return 1
-    [ "$_oiv_state" = 'install ok installed' ] || return 1
+    # Entware OPKG writes the middle status word as "ok" for an ordinary
+    # install and "user" for an explicitly user-installed package:
+    #   Status: install ok installed
+    #   Status: install user installed
+    # Both are installed records. "hold" is intentionally not accepted, and
+    # any want/state other than install/installed is rejected.
+    _oiv_want=''
+    _oiv_flag=''
+    _oiv_final=''
+    set -- $_oiv_state
+    [ "$#" -eq 3 ] || return 1
+    _oiv_want=$1
+    _oiv_flag=$2
+    _oiv_final=$3
+    [ "$_oiv_want" = 'install' ] || return 1
+    [ "$_oiv_final" = 'installed' ] || return 1
+    case "$_oiv_flag" in
+        ok|user) ;;
+        *) return 1 ;;
+    esac
     case "$_oiv_version" in
         ''|*[!A-Za-z0-9.~+-]*) return 1 ;;
     esac

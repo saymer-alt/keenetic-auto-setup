@@ -2357,7 +2357,10 @@ else
     fi
 
     # Config (nested scalars; package defaults as fallback)
+    # BEGIN DOCTOR MT DNS CONFIG v1
+    MT_DNS_MODE=""
     MT_DNS_PORT=3553
+    MT_NFQ_NUM=3553
     MT_WEB_PORT=8080
     MT_UPSTREAM_ADDR=127.0.0.1
     MT_UPSTREAM_PORT=53
@@ -2369,8 +2372,16 @@ else
     MT_CFG_SRC="package defaults"
     if [ -r "$MT_CFG" ]; then
         MT_CFG_SRC="$MT_CFG"
-        _v=$(awk '/^  dnsProxy:/{f=1;next} /^  [^[:space:]#]/{f=0} f&&/^    port:/{print $2; exit}' "$MT_CFG")
+        _v=$(awk '/^  dnsProxy:/{f=1;next} /^  [^[:space:]#]/{f=0} f&&/^    mode:/{print $2; exit}' "$MT_CFG")
+        [ -n "$_v" ] && MT_DNS_MODE=$(printf '%s' "$_v" | tr -d '"\r')
+        _v=$(awk '/^  dnsProxy:/{d=1;next} /^  [^[:space:]#]/{d=0} d&&/^    host:/{f=1;next} f&&/^    [^[:space:]#]/{f=0} f&&/^      port:/{print $2; exit}' "$MT_CFG")
         is_num "$_v" && MT_DNS_PORT=$_v
+        if [ "$MT_DNS_PORT" = "3553" ]; then
+            _v=$(awk '/^  dnsProxy:/{f=1;next} /^  [^[:space:]#]/{f=0} f&&/^    port:/{print $2; exit}' "$MT_CFG")
+            is_num "$_v" && MT_DNS_PORT=$_v
+        fi
+        _v=$(awk '/^    nfqueue:/{f=1;next} /^    [^[:space:]#]/{f=0} f&&/^      queueNum:/{print $2; exit}' "$MT_CFG")
+        is_num "$_v" && MT_NFQ_NUM=$_v
         _v=$(awk '/^  httpWeb:/{f=1;next} /^  [^[:space:]#]/{f=0} f&&/^    port:/{print $2; exit}' "$MT_CFG")
         is_num "$_v" && MT_WEB_PORT=$_v
         _v=$(awk '/^  httpWeb:/{f=1;next} /^  [^[:space:]#]/{f=0} f&&/^    enabled:/{print $2; exit}' "$MT_CFG")
@@ -2383,7 +2394,7 @@ else
         [ -n "$_v" ] && MT_CHAIN=$(printf '%s' "$_v" | tr -d '"\r')
         _v=$(awk '/^        tablePrefix:/{print $2; exit}' "$MT_CFG")
         [ -n "$_v" ] && MT_IPSET_PREFIX=$(printf '%s' "$_v" | tr -d '"\r')
-        _v=$(awk '/^      disableRemap53:/{print $2; exit}' "$MT_CFG")
+        _v=$(awk '/^    disableRemap53:/{print $2; exit} /^      disableRemap53:/{print $2; exit}' "$MT_CFG")
         [ -n "$_v" ] && MT_REMAP=$(printf '%s' "$_v" | tr -d '\r')
         # BEGIN DOCTOR MT LINK PARSE v1
         # YAML "- br0" is a sequence item, not a sibling key. Two shapes
@@ -2425,8 +2436,18 @@ else
         ' "$MT_CFG" | tr '\n' ' ')
         # END DOCTOR MT LINK PARSE v1
     fi
+    if [ -z "$MT_DNS_MODE" ]; then
+        # 0.9.0 unmarshals a legacy config into DefaultAppConfig: missing mode
+        # is auto, missing nfqueue keeps queueNum 3553. 0.8.x has no mode and
+        # only the DNS proxy.
+        case "$MT_VER" in
+            0.9.*|0.1[0-9].*|[1-9].*) MT_DNS_MODE=auto ;;
+            *) MT_DNS_MODE=proxy ;;
+        esac
+    fi
+    # END DOCTOR MT DNS CONFIG v1
     info "MT config source: $MT_CFG_SRC"
-    info "DNS proxy: port $MT_DNS_PORT -> upstream $MT_UPSTREAM_ADDR:$MT_UPSTREAM_PORT"
+    info "DNS interception configured: mode $MT_DNS_MODE; proxy port $MT_DNS_PORT -> upstream $MT_UPSTREAM_ADDR:$MT_UPSTREAM_PORT; NFQUEUE $MT_NFQ_NUM"
     info "Web UI: port $MT_WEB_PORT (enabled: $MT_WEB_ENABLED)"
     info "Link interfaces: ${MT_LINK:-<none>}; iptables chain prefix: $MT_CHAIN; ipset prefix: $MT_IPSET_PREFIX; remap53 disabled: $MT_REMAP"
     # BEGIN DOCTOR MT ROUTING SCOPE v1
@@ -2619,9 +2640,30 @@ else
     # iptables -S listings, ipset name list, ip rule/route listing. A busy
     # xtables lock or an absent tool is reported as UNKNOWN, never silently
     # as zero, and never auto-fixed.
+    # BEGIN DOCTOR MT NETFILTER EFFECTIVE v1
+    # CONFIGURED (config.yaml) vs OBSERVED (actual iptables/ipset/ip state),
+    # issue #327 and KAS1811-02A. Strictly read-only: iptables -S listings,
+    # ipset name list, ip rule/route listing. A busy xtables lock or an absent
+    # tool is UNKNOWN, never silently zero, and never auto-fixed.
+    #
+    # configured is only an expectation. NFQUEUE is observed only with the
+    # chain definition, an NFQUEUE target in that chain with the configured
+    # queue number, and a jump into the chain. A bare/residual MT_DNSQ chain
+    # is not effective interception. Rule/listener presence is still not
+    # functional DNS routing proof.
+    MT_DNS_MODE=${MT_DNS_MODE:-proxy}
+    MT_NFQ_NUM=${MT_NFQ_NUM:-3553}
+    MT_DNS_OBSERVED=unknown
+    MT_DNS_STATE=UNKNOWN
+    MT_DNS_LISTENER_RC=2
     MT_EFF_CHAINS=unknown
     MT_EFF_SET_RULES=unknown
     MT_EFF_DNAT53=unknown
+    MT_EFF_DNSQ=unknown
+    MT_EFF_DNSQ_DEF=unknown
+    MT_EFF_DNSQ_TARGET=unknown
+    MT_EFF_DNSQ_JUMP=unknown
+    MT_EFF_DNS_MODE=unknown
     MT_EFF_IPSETS=unknown
     MT_EFF_FWMARK=unknown
     MT_EFF_MITUN0_ROUTES=unknown
@@ -2637,6 +2679,30 @@ else
             MT_EFF_CHAINS=$(printf '%s\n' "$MT_MANGLE_DUMP" | grep -c "^-N $MT_CHAIN") || MT_EFF_CHAINS=0
             MT_EFF_SET_RULES=$(printf '%s\n' "$MT_MANGLE_DUMP" | grep -c -- "--match-set $MT_IPSET_PREFIX") || MT_EFF_SET_RULES=0
             MT_EFF_DNAT53=$(printf '%s\n' "$MT_NAT_DUMP" | grep "dport 53" | grep -c "DNAT.*:$MT_DNS_PORT\b") || MT_EFF_DNAT53=0
+            MT_EFF_DNSQ=$(printf '%s\n' "$MT_MANGLE_DUMP" | grep -Fc -- "${MT_CHAIN}DNSQ") || MT_EFF_DNSQ=0
+            MT_EFF_DNSQ_DEF=$(printf '%s\n' "$MT_MANGLE_DUMP" | awk -v chain="${MT_CHAIN}DNSQ" '$1 == "-N" && $2 == chain { n++ } END { print n + 0 }')
+            MT_EFF_DNSQ_TARGET=$(printf '%s\n' "$MT_MANGLE_DUMP" | awk -v chain="${MT_CHAIN}DNSQ" -v q="$MT_NFQ_NUM" '
+                function boundary(s, p, n,   r) {
+                    r = substr(s, p + n, 1)
+                    return r == "" || r == " "
+                }
+                $1 == "-A" && $2 == chain && index($0, "-j NFQUEUE") {
+                    p = index($0, "--queue-num " q)
+                    if (p && boundary($0, p, length("--queue-num " q))) n++
+                    p = index($0, "--queue-num=" q)
+                    if (p && boundary($0, p, length("--queue-num=" q))) n++
+                }
+                END { print n + 0 }')
+            MT_EFF_DNSQ_JUMP=$(printf '%s\n' "$MT_MANGLE_DUMP" | awk -v chain="${MT_CHAIN}DNSQ" '
+                function boundary(s, p, n,   r) {
+                    r = substr(s, p + n, 1)
+                    return r == "" || r == " "
+                }
+                $1 == "-A" && $2 != chain {
+                    p = index($0, "-j " chain)
+                    if (p && boundary($0, p, 3 + length(chain))) n++
+                }
+                END { print n + 0 }')
         else
             _eff_note="iptables busy or unreadable (firewall rebuild in progress); re-run Doctor in a few minutes"
         fi
@@ -2659,7 +2725,67 @@ else
             MT_EFF_MITUN0_ROUTES=$(printf '%s\n' "$MT_IPROUTE_DUMP" | grep -c "mitun0") || MT_EFF_MITUN0_ROUTES=0
         fi
     fi
-    info "MT effective netfilter (observed): mangle ${MT_CHAIN}chains=$MT_EFF_CHAINS, ipset-match rules=$MT_EFF_SET_RULES, nat dport53-DNAT:$MT_DNS_PORT=$MT_EFF_DNAT53, ipsets=$MT_EFF_IPSETS, fwmark rules=$MT_EFF_FWMARK, mitun0 routes=$MT_EFF_MITUN0_ROUTES"
+    # Listener observation is separate from rules. It is used for proxy mode,
+    # especially when disableRemap53=true makes DNAT intentionally absent.
+    if command -v port_listening >/dev/null 2>&1; then
+        port_listening "$MT_DNS_PORT"; _lt=$PL_RC
+        udp_listening "$MT_DNS_PORT"; _lu=$UL_RC
+        if [ "$_lt" = "0" ] || [ "$_lu" = "0" ]; then
+            MT_DNS_LISTENER_RC=0
+        elif [ "$_lt" = "2" ] || [ "$_lu" = "2" ]; then
+            MT_DNS_LISTENER_RC=2
+        else
+            MT_DNS_LISTENER_RC=1
+        fi
+    fi
+    if [ "$MT_EFF_READY" -eq 1 ]; then
+        _mt_nfq=0
+        [ "$MT_EFF_DNSQ_DEF" != "0" ] && [ "$MT_EFF_DNSQ_TARGET" != "0" ] &&
+            [ "$MT_EFF_DNSQ_JUMP" != "0" ] && _mt_nfq=1
+        _mt_proxy=0
+        [ "$MT_EFF_DNAT53" != "0" ] && _mt_proxy=1
+        [ "$MT_DNS_LISTENER_RC" -eq 0 ] && _mt_proxy=1
+        if [ "$_mt_nfq" -eq 1 ] && [ "$_mt_proxy" -eq 1 ]; then
+            MT_DNS_OBSERVED=ambiguous
+        elif [ "$_mt_nfq" -eq 1 ]; then
+            MT_DNS_OBSERVED=nfqueue
+        elif [ "$_mt_proxy" -eq 1 ]; then
+            MT_DNS_OBSERVED=proxy
+        elif [ "$MT_DNS_MODE" = "nfqueue" ]; then
+            # nfqueue has no proxy listener; missing NFQUEUE evidence is
+            # CONFIGURED_ONLY, not an unknown proxy listener.
+            MT_DNS_OBSERVED=none
+        elif [ "$MT_DNS_LISTENER_RC" -eq 2 ]; then
+            MT_DNS_OBSERVED=unknown
+        else
+            MT_DNS_OBSERVED=none
+        fi
+    fi
+    case "$MT_DNS_OBSERVED" in
+        ambiguous) MT_DNS_STATE=AMBIGUOUS ;;
+        unknown) MT_DNS_STATE=UNKNOWN ;;
+        *)
+            case "$MT_DNS_MODE" in
+                nfqueue|proxy)
+                    if [ "$MT_DNS_OBSERVED" = "$MT_DNS_MODE" ]; then
+                        MT_DNS_STATE=CONFIRMED
+                    elif [ "$MT_DNS_OBSERVED" = "none" ]; then
+                        MT_DNS_STATE=CONFIGURED_ONLY
+                    else
+                        MT_DNS_STATE=MISMATCH
+                    fi ;;
+                auto)
+                    case "$MT_DNS_OBSERVED" in
+                        nfqueue|proxy) MT_DNS_STATE="OBSERVED_$MT_DNS_OBSERVED" ;;
+                        none) MT_DNS_STATE=NONE ;;
+                        *) MT_DNS_STATE=UNKNOWN ;;
+                    esac ;;
+                *) MT_DNS_STATE=UNKNOWN ;;
+            esac ;;
+    esac
+    MT_EFF_DNS_MODE=$MT_DNS_OBSERVED
+    info "MT DNS interception (observed): configured=$MT_DNS_MODE observed=$MT_DNS_OBSERVED state=$MT_DNS_STATE; proxy listener rc=$MT_DNS_LISTENER_RC"
+    info "MT effective netfilter (observed): mangle ${MT_CHAIN}chains=$MT_EFF_CHAINS, ipset-match rules=$MT_EFF_SET_RULES, nat dport53-DNAT:$MT_DNS_PORT=$MT_EFF_DNAT53, ${MT_CHAIN}DNSQ-def=$MT_EFF_DNSQ_DEF, ${MT_CHAIN}DNSQ-nfqueue=$MT_EFF_DNSQ_TARGET, ${MT_CHAIN}DNSQ-jump=$MT_EFF_DNSQ_JUMP, ipsets=$MT_EFF_IPSETS, fwmark rules=$MT_EFF_FWMARK, mitun0 routes=$MT_EFF_MITUN0_ROUTES"
     [ -n "$_eff_note" ] && info "MT effective netfilter limited: $_eff_note"
     if [ "$MT_EFF_READY" -eq 1 ]; then
         if [ "$MT_PROCS" -gt 0 ] && [ "$MT_EFF_CHAINS" = "0" ]; then
@@ -2671,28 +2797,64 @@ else
         if [ "$MT_REMAP" = "true" ] && [ "$MT_EFF_DNAT53" != "0" ] && [ "$MT_EFF_DNAT53" != "unknown" ]; then
             warn "configured disableRemap53=true but effective DNAT to port $MT_DNS_PORT exists: CONFIGURED/EFFECTIVE mismatch for DNS interception"
         fi
-        if [ "$MT_REMAP" != "true" ] && [ "$MT_PROCS" -gt 0 ] && [ "$MT_EFF_DNAT53" = "0" ]; then
-            warn "DNS interception configured but no effective DNAT to port $MT_DNS_PORT: clients may be bypassing MagiTrickle DNS despite a running daemon"
-        fi
+        case "$MT_DNS_STATE" in
+            CONFIRMED)
+                if [ "$MT_DNS_MODE" = "proxy" ] && [ "$MT_REMAP" = "true" ]; then
+                    info "configured DNS mode proxy with disableRemap53=true: DNAT is intentionally off; the observed proxy listener is the expected mechanism (not functional proof)"
+                fi ;;
+            AMBIGUOUS)
+                warn "DNS interception is ambiguous: both complete ${MT_CHAIN}DNSQ NFQUEUE evidence and proxy listener/DNAT evidence are present; a stale or mixed rule set may be active" ;;
+            MISMATCH)
+                warn "DNS mode mismatch: configured $MT_DNS_MODE but observed $MT_DNS_OBSERVED; neither state proves functional DNS routing" ;;
+            CONFIGURED_ONLY)
+                case "$MT_DNS_MODE" in
+                    nfqueue)
+                        warn "configured DNS mode nfqueue but no complete observed ${MT_CHAIN}DNSQ chain with NFQUEUE queue $MT_NFQ_NUM and a jump; a bare or residual chain is not effective interception" ;;
+                    proxy)
+                        if [ "$MT_REMAP" = "true" ]; then
+                            info "configured DNS mode proxy with disableRemap53=true: DNAT is intentionally off; the proxy listener is checked separately"
+                        else
+                            warn "DNS interception configured but no effective DNAT to port $MT_DNS_PORT: clients may be bypassing MagiTrickle DNS despite a running daemon"
+                        fi ;;
+                esac ;;
+            OBSERVED_nfqueue)
+                info "configured DNS mode auto; observed complete ${MT_CHAIN}DNSQ NFQUEUE rule set (queue $MT_NFQ_NUM); rule presence is not functional proof" ;;
+            OBSERVED_proxy)
+                info "configured DNS mode auto; observed proxy listener/DNAT evidence; presence is not functional proof" ;;
+            NONE)
+                if [ "$MT_REMAP" = "true" ]; then
+                    info "configured DNS mode auto with disableRemap53=true: DNAT is intentionally off; proxy listener is checked separately"
+                else
+                    warn "configured DNS mode auto but neither a complete ${MT_CHAIN}DNSQ NFQUEUE rule set nor a DNS listener/DNAT was observed"
+                fi ;;
+            UNKNOWN)
+                info "DNS interception mode is UNKNOWN: effective state cannot be confirmed from the available read-only evidence"
+                if [ "$MT_DNS_MODE" = "proxy" ] && [ "$MT_REMAP" != "true" ] &&
+                   [ "$MT_EFF_DNAT53" = "0" ]; then
+                    warn "DNS interception configured but no effective DNAT to port $MT_DNS_PORT: clients may be bypassing MagiTrickle DNS despite a running daemon"
+                fi ;;
+        esac
     fi
     # END DOCTOR MT NETFILTER EFFECTIVE v1
 
-        # Layer 2: listeners (only meaningful when the process runs)
+        # Layer 2: listeners (proxy mode only; nfqueue has no listener)
         _dns_listening=0
         if [ "$MT_PROCS" -eq 0 ]; then
             info "magitrickled is not running - listener, function and netfilter checks are informational only"
-        else
-            port_listening "$MT_DNS_PORT"
-            _tcp=$PL_RC
-            udp_listening "$MT_DNS_PORT"
-            _udp=$UL_RC
-            if [ "$_tcp" = "0" ] || [ "$_udp" = "0" ]; then
+        elif [ "$MT_DNS_OBSERVED" = "nfqueue" ]; then
+            info "DNS interception uses observed NFQUEUE evidence (${MT_CHAIN}DNSQ, queue $MT_NFQ_NUM); the DNS proxy listener on :$MT_DNS_PORT is not expected in this mode; rule presence is not functional DNS routing proof"
+        elif [ "$MT_DNS_OBSERVED" = "proxy" ] || [ "$MT_DNS_MODE" = "proxy" ]; then
+            if [ "$MT_DNS_LISTENER_RC" -eq 0 ]; then
                 ok "DNS proxy port $MT_DNS_PORT is listening"
                 _dns_listening=1
-            elif [ "$_tcp" = "2" ] || [ "$_udp" = "2" ]; then
+            elif [ "$MT_DNS_LISTENER_RC" -eq 2 ]; then
                 info "Cannot verify the DNS listener (no netstat/ss and no /proc/net)"
             else
-                warn "magitrickled is running but DNS proxy port $MT_DNS_PORT is not listening"
+                if [ "$MT_REMAP" = "true" ]; then
+                    warn "magitrickled is running but DNS proxy port $MT_DNS_PORT is not listening; disableRemap53=true makes this listener the expected DNS interception path (DNAT is intentionally off)"
+                else
+                    warn "magitrickled is running but DNS proxy port $MT_DNS_PORT is not listening"
+                fi
             fi
 
             # Layer 3: function (a real DNS query through the proxy);
@@ -2715,19 +2877,23 @@ else
             else
                 info "Functional DNS check skipped: no dig available (busybox nslookup cannot target custom ports)"
             fi
-
-        # netfilter facts (read-only; presence checks only)
-        if [ "$MT_REMAP" = "true" ]; then
-            info "disableRemap53=true - port 53 remap is intentionally off"
-        elif command -v iptables >/dev/null 2>&1; then
-            MT_REMAP_N=$(iptables -t nat -S 2>/dev/null | grep -c "DNAT.*:$MT_DNS_PORT\b") || MT_REMAP_N=0
-            if [ "$MT_REMAP_N" -gt 0 ]; then
-                ok "Port 53 remap rules found in nat (DNAT -> :$MT_DNS_PORT): $MT_REMAP_N"
-            else
-                warn "No port-53 remap rules found in nat - DNS interception is inactive (clients bypass MagiTrickle)"
-            fi
+        elif [ "$MT_DNS_OBSERVED" = "ambiguous" ]; then
+            info "DNS interception is ambiguous; listener and functional checks are informational only"
         else
-            info "iptables not available - remap rules not checked"
+            info "Effective DNS interception mode is unknown or not observed; listener and functional DNS checks skipped"
+        fi
+
+        # netfilter facts (read-only; presence checks only, not functional proof)
+        if [ "$MT_DNS_OBSERVED" = "nfqueue" ]; then
+            info "NFQUEUE mode observed: port-53 DNAT is not expected; ${MT_CHAIN}DNSQ rules are the configured mechanism (presence is not functional proof)"
+        elif [ "$MT_REMAP" = "true" ]; then
+            info "disableRemap53=true - port 53 DNAT is intentionally off; the proxy listener is the expected mechanism"
+        elif [ "$MT_EFF_DNAT53" != "0" ] && [ "$MT_EFF_DNAT53" != "unknown" ]; then
+            info "Port 53 remap rules found in nat (DNAT -> :$MT_DNS_PORT): $MT_EFF_DNAT53 (presence is not functional proof)"
+        elif [ "$MT_DNS_MODE" = "proxy" ] || [ "$MT_DNS_OBSERVED" = "proxy" ]; then
+            warn "No port-53 remap rules found in nat - DNS interception is inactive (clients bypass MagiTrickle)"
+        else
+            info "No port-53 DNAT observed; DNS interception mechanism is not confirmed"
         fi
         if command -v ipset >/dev/null 2>&1; then
             MT_IPSET_N=$(ipset list -name 2>/dev/null | grep -c "^$MT_IPSET_PREFIX") || MT_IPSET_N=0
@@ -2735,7 +2901,6 @@ else
         else
             info "ipset not available - ipset tables not checked"
         fi
-    fi
 
     # Web UI / API liveness (HTTP code only, body is discarded)
     if [ "$MT_WEB_ENABLED" != "false" ] && [ "$MT_PROCS" -gt 0 ]; then

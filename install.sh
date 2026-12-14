@@ -2480,14 +2480,82 @@ mt_wait_runtime() {
     done
     return "$_mt_wait_state"
 }
-# Effective DNS proxy port from the MagiTrickle config; package default 3553
-# as fallback (the same defaults as the read-only Doctor MT section).
+# Effective DNS interception settings from the MagiTrickle config.
+# 0.9.0 adds dnsProxy.mode (auto|nfqueue|proxy), nested host.port and
+# nfqueue.queueNum; 0.8.x has no mode and uses the DNS proxy with a flat or
+# nested port. Never write this file or toggle modes from diagnostics.
+#
+# configured != observed: a configured mode is only an expectation. The
+# observed mechanism is derived from live rules/listeners. A bare or residual
+# <prefix>DNSQ chain is not NFQUEUE interception; the chain must contain an
+# NFQUEUE target with the configured queue number and be jumped to from a
+# real chain. Rule/listener presence is still not proof of functional DNS
+# routing.
+MT_PKG_VER="${MT_PKG_VER:-}"
+MT_DNS_MODE=""
+MT_DNS_OBSERVED=unknown
+MT_DNS_STATE=UNKNOWN
+MT_DNS_PORT=3553
+MT_NFQ_NUM=3553
+MT_CHAIN="MT_"
+MT_REMAP="false"
+MT_DNS_LISTENER_RC=2
+MT_DNS_NFQ_RC=2
+MT_DNS_DNAT=0
+
+magitrickle_pkg_version() {
+    if [ -z "$MT_PKG_VER" ] && command -v opkg >/dev/null 2>&1; then
+        MT_PKG_VER=$(opkg list-installed 2>/dev/null |
+            awk '$1 == "magitrickle" { if ($2 == "-" && $3 != "") print $3; else print $2; exit }')
+    fi
+}
+magitrickle_version_is_090_plus() {
+    magitrickle_pkg_version
+    case "$MT_PKG_VER" in
+        0.9.*|0.1[0-9].*|[1-9].*) return 0 ;;
+    esac
+    return 1
+}
+magitrickle_dns_config() {
+    MT_DNS_MODE=""
+    MT_DNS_PORT=3553
+    MT_NFQ_NUM=3553
+    MT_CHAIN="MT_"
+    MT_REMAP="false"
+    if [ ! -r "$MT_CFG_PATH" ]; then
+        MT_DNS_MODE=proxy
+        _mt_dns_port=$MT_DNS_PORT
+        return 0
+    fi
+    _mt_v=$(awk '/^  dnsProxy:/{f=1;next} /^  [^[:space:]#]/{f=0} f&&/^    mode:/{print $2; exit}' "$MT_CFG_PATH")
+    [ -n "$_mt_v" ] && MT_DNS_MODE=$(printf '%s' "$_mt_v" | tr -d '"\r')
+    _mt_v=$(awk '/^  dnsProxy:/{d=1;next} /^  [^[:space:]#]/{d=0} d&&/^    host:/{f=1;next} f&&/^    [^[:space:]#]/{f=0} f&&/^      port:/{print $2; exit}' "$MT_CFG_PATH")
+    case "$_mt_v" in ''|*[!0-9]*) ;; *) MT_DNS_PORT=$_mt_v ;; esac
+    if [ "$MT_DNS_PORT" = 3553 ]; then
+        # Legacy flat dnsProxy.port (0.8.x or older custom configs).
+        _mt_v=$(awk '/^  dnsProxy:/{f=1;next} /^  [^[:space:]#]/{f=0} f&&/^    port:/{print $2; exit}' "$MT_CFG_PATH")
+        case "$_mt_v" in ''|*[!0-9]*) ;; *) MT_DNS_PORT=$_mt_v ;; esac
+    fi
+    _mt_v=$(awk '/^  dnsProxy:/{d=1;next} /^  [^[:space:]#]/{d=0} d&&/^    nfqueue:/{f=1;next} f&&/^    [^[:space:]#]/{f=0} f&&/^      queueNum:/{print $2; exit}' "$MT_CFG_PATH")
+    case "$_mt_v" in ''|*[!0-9]*) ;; *) MT_NFQ_NUM=$_mt_v ;; esac
+    _mt_v=$(awk '/^      chainPrefix:/{print $2; exit}' "$MT_CFG_PATH")
+    [ -n "$_mt_v" ] && MT_CHAIN=$(printf '%s' "$_mt_v" | tr -d '"\r')
+    _mt_v=$(awk '/^    disableRemap53:/{print $2; exit}' "$MT_CFG_PATH")
+    [ -n "$_mt_v" ] && MT_REMAP=$(printf '%s' "$_mt_v" | tr -d '\r')
+    if [ -z "$MT_DNS_MODE" ]; then
+        # 0.9.0 unmarshals a legacy config into DefaultAppConfig, so a missing
+        # mode is auto and a missing nfqueue section keeps queueNum 3553.
+        # 0.8.x has no mode at all and only the DNS proxy.
+        if magitrickle_version_is_090_plus; then
+            MT_DNS_MODE=auto
+        else
+            MT_DNS_MODE=proxy
+        fi
+    fi
+    _mt_dns_port=$MT_DNS_PORT
+}
 magitrickle_dns_port() {
-    _mt_dns_port=3553
-    [ -r "$MT_CFG_PATH" ] || return 0
-    _mt_v=$(awk '/^  dnsProxy:/{f=1;next} /^  [^[:space:]#]/{f=0} f&&/^    port:/{print $2; exit}' "$MT_CFG_PATH")
-    case "$_mt_v" in ''|*[!0-9]*) return 0 ;; esac
-    _mt_dns_port=$_mt_v
+    magitrickle_dns_config
 }
 magitrickle_dns_listening() {
     if command -v netstat >/dev/null 2>&1; then
@@ -2499,6 +2567,95 @@ magitrickle_dns_listening() {
         return $?
     fi
     return 2
+}
+# NFQUEUE is observed only with all three pieces: the chain definition, an
+# NFQUEUE target in that chain with the configured queue number, and a jump
+# into the chain from another chain. An empty/residual chain or a chain with
+# no jump is not effective interception.
+magitrickle_dnsq_observed() {
+    command -v iptables >/dev/null 2>&1 || return 2
+    _mt_q_dump=$(iptables -t mangle -S 2>/dev/null) || return 2
+    printf '%s\n' "$_mt_q_dump" | awk -v chain="${MT_CHAIN}DNSQ" -v q="${MT_NFQ_NUM}" '
+        function boundary(s, p, n,   r) {
+            r = substr(s, p + n, 1)
+            return r == "" || r == " "
+        }
+        $1 == "-N" && $2 == chain { defined = 1 }
+        $1 == "-A" && $2 == chain {
+            if (index($0, "-j NFQUEUE")) {
+                p = index($0, "--queue-num " q)
+                if (p && boundary($0, p, length("--queue-num " q))) target = 1
+                p = index($0, "--queue-num=" q)
+                if (p && boundary($0, p, length("--queue-num=" q))) target = 1
+            }
+        }
+        $1 == "-A" && $2 != chain {
+            p = index($0, "-j " chain)
+            if (p && boundary($0, p, 3 + length(chain))) jumped = 1
+        }
+        END { exit !(defined && target && jumped) }
+    '
+}
+magitrickle_dns_observe() {
+    MT_DNS_OBSERVED=unknown
+    MT_DNS_NFQ_RC=2
+    MT_DNS_LISTENER_RC=2
+    MT_DNS_DNAT=0
+    magitrickle_dnsq_observed; MT_DNS_NFQ_RC=$?
+    magitrickle_dns_listening; MT_DNS_LISTENER_RC=$?
+    _mt_nat_rc=1
+    if command -v iptables >/dev/null 2>&1; then
+        _mt_nat=$(iptables -t nat -S 2>/dev/null) && _mt_nat_rc=0 || _mt_nat_rc=1
+        if [ "$_mt_nat_rc" -eq 0 ]; then
+            if printf '%s\n' "$_mt_nat" | grep -Fq -- "dport 53" &&
+               printf '%s\n' "$_mt_nat" | grep -Eq "DNAT.*:${MT_DNS_PORT}( |$)"; then
+                MT_DNS_DNAT=1
+            fi
+        fi
+    fi
+    _mt_proxy=0
+    [ "$MT_DNS_DNAT" -eq 1 ] && _mt_proxy=1
+    [ "$MT_DNS_LISTENER_RC" -eq 0 ] && _mt_proxy=1
+    if [ "$MT_DNS_NFQ_RC" -eq 0 ] && [ "$_mt_proxy" -eq 1 ]; then
+        MT_DNS_OBSERVED=ambiguous
+    elif [ "$MT_DNS_NFQ_RC" -eq 0 ]; then
+        MT_DNS_OBSERVED=nfqueue
+    elif [ "$_mt_proxy" -eq 1 ]; then
+        MT_DNS_OBSERVED=proxy
+    elif [ "$MT_DNS_NFQ_RC" -eq 2 ] || [ "$_mt_nat_rc" -ne 0 ]; then
+        MT_DNS_OBSERVED=unknown
+    else
+        MT_DNS_OBSERVED=none
+    fi
+}
+magitrickle_dns_state() {
+    MT_DNS_STATE=UNKNOWN
+    case "$MT_DNS_OBSERVED" in
+        ambiguous)
+            MT_DNS_STATE=AMBIGUOUS
+            return 0 ;;
+        unknown)
+            MT_DNS_STATE=UNKNOWN
+            return 0 ;;
+    esac
+    case "$MT_DNS_MODE" in
+        nfqueue|proxy)
+            if [ "$MT_DNS_OBSERVED" = "$MT_DNS_MODE" ]; then
+                MT_DNS_STATE=CONFIRMED
+            elif [ "$MT_DNS_OBSERVED" = "none" ]; then
+                MT_DNS_STATE=CONFIGURED_ONLY
+            else
+                MT_DNS_STATE=MISMATCH
+            fi ;;
+        auto)
+            case "$MT_DNS_OBSERVED" in
+                nfqueue|proxy) MT_DNS_STATE="OBSERVED_$MT_DNS_OBSERVED" ;;
+                none) MT_DNS_STATE=NONE ;;
+                *) MT_DNS_STATE=UNKNOWN ;;
+            esac ;;
+        *)
+            MT_DNS_STATE=UNKNOWN ;;
+    esac
 }
 # Bounded post-start runtime confirmation, read-only toward the service: the
 # installer performs exactly ONE managed start above and this gate never
@@ -2512,15 +2669,84 @@ magitrickle_dns_listening() {
 mt_confirm_after_start() {
     mt_wait_runtime; _mt_state=$?
     if [ "$_mt_state" -eq 0 ]; then
-        magitrickle_dns_listening; _mt_listen=$?
-        if [ "$_mt_listen" -eq 0 ]; then
-            log "MagiTrickle installed and started (magitrickled running, DNS listener on port $_mt_dns_port confirmed)"
-        elif [ "$_mt_listen" -eq 2 ]; then
-            log "MagiTrickle installed and started (magitrickled process confirmed; DNS listener check unavailable on this system)"
-        else
-            warn "MT_LISTENER_MISSING: magitrickled is running but DNS port $_mt_dns_port is not listening yet - the daemon may still be initializing; re-check with Doctor (MagiTrickle section)"
-        fi
-        return 0
+        magitrickle_dns_config
+        magitrickle_dns_observe
+        magitrickle_dns_state
+        case "$MT_DNS_STATE" in
+            CONFIRMED)
+                case "$MT_DNS_MODE" in
+                    nfqueue)
+                        log "MagiTrickle installed and started (magitrickled running; configured nfqueue; observed complete ${MT_CHAIN}DNSQ chain with NFQUEUE queue ${MT_NFQ_NUM} and a jump; rule presence is not functional DNS proof)" ;;
+                    proxy)
+                        if [ "$MT_REMAP" = "true" ]; then
+                            log "MagiTrickle installed and started (magitrickled running; configured proxy with disableRemap53=true; observed DNS listener on port $_mt_dns_port confirmed; DNAT intentionally off; listener presence is not functional DNS proof)"
+                        else
+                            log "MagiTrickle installed and started (magitrickled running; configured proxy; observed DNS listener on port $_mt_dns_port confirmed and/or port-53 DNAT; presence is not functional DNS proof)"
+                        fi ;;
+                esac
+                return 0 ;;
+            CONFIGURED_ONLY)
+                case "$MT_DNS_MODE" in
+                    nfqueue)
+                        warn "MT_DNSQ_INCOMPLETE: configured nfqueue but no complete observed ${MT_CHAIN}DNSQ chain with NFQUEUE queue ${MT_NFQ_NUM} and a jump; empty or residual chains do not prove interception" ;;
+                    proxy)
+                        if [ "$MT_DNS_LISTENER_RC" -eq 1 ]; then
+                            if [ "$MT_REMAP" = "true" ]; then
+                                warn "MT_LISTENER_MISSING: configured proxy with disableRemap53=true but DNS listener on port $_mt_dns_port is not listening; DNAT is intentionally off"
+                            else
+                                warn "MT_LISTENER_MISSING: configured proxy but DNS listener on port $_mt_dns_port is not listening and no DNAT was observed"
+                            fi
+                        elif [ "$MT_DNS_LISTENER_RC" -eq 2 ]; then
+                            log "MagiTrickle installed and started (magitrickled process confirmed; configured proxy but DNS listener check is unavailable and no DNAT was observed; effective mode not confirmed)"
+                        else
+                            warn "MT_DNS_PROXY_UNCONFIRMED: configured proxy but neither DNS listener nor DNAT was observed"
+                        fi ;;
+                esac
+                return 0 ;;
+            MISMATCH)
+                warn "MT_DNS_MODE_MISMATCH: configured $MT_DNS_MODE but observed $MT_DNS_OBSERVED; neither state proves functional DNS routing"
+                return 0 ;;
+            AMBIGUOUS)
+                warn "MT_DNS_MODE_AMBIGUOUS: both complete NFQUEUE evidence and proxy listener/DNAT evidence were observed; stale or mixed rules require review"
+                return 0 ;;
+            OBSERVED_nfqueue)
+                log "MagiTrickle installed and started (magitrickled running; configured auto; observed nfqueue: complete ${MT_CHAIN}DNSQ chain with NFQUEUE queue ${MT_NFQ_NUM} and a jump; rule presence is not functional DNS proof)"
+                return 0 ;;
+            OBSERVED_proxy)
+                if [ "$MT_REMAP" = "true" ]; then
+                    log "MagiTrickle installed and started (magitrickled running; configured auto; observed proxy with disableRemap53=true and DNS listener on port $_mt_dns_port; DNAT intentionally off; listener presence is not functional DNS proof)"
+                else
+                    log "MagiTrickle installed and started (magitrickled running; configured auto; observed proxy listener/DNAT; presence is not functional DNS proof)"
+                fi
+                return 0 ;;
+            NONE)
+                warn "MT_DNS_MODE_UNCONFIRMED: configured auto but neither a complete ${MT_CHAIN}DNSQ NFQUEUE rule set nor a DNS listener/DNAT was observed"
+                return 0 ;;
+            *)
+                case "$MT_DNS_MODE" in
+                    nfqueue)
+                        if [ "$MT_DNS_NFQ_RC" -eq 1 ]; then
+                            warn "MT_DNSQ_INCOMPLETE: configured nfqueue but no complete observed ${MT_CHAIN}DNSQ chain with NFQUEUE queue ${MT_NFQ_NUM} and a jump"
+                        else
+                            log "MagiTrickle installed and started (magitrickled process confirmed; configured nfqueue but NFQUEUE rules cannot be read; effective mode not confirmed)"
+                        fi ;;
+                    proxy)
+                        if [ "$MT_DNS_LISTENER_RC" -eq 1 ]; then
+                            if [ "$MT_REMAP" = "true" ]; then
+                                warn "MT_LISTENER_MISSING: configured proxy with disableRemap53=true but DNS listener on port $_mt_dns_port is not listening; DNAT is intentionally off"
+                            else
+                                warn "MT_LISTENER_MISSING: configured proxy but DNS listener on port $_mt_dns_port is not listening"
+                            fi
+                        elif [ "$MT_DNS_LISTENER_RC" -eq 2 ]; then
+                            log "MagiTrickle installed and started (magitrickled process confirmed; DNS listener check unavailable on this system; effective mode not confirmed)"
+                        else
+                            warn "MT_DNS_PROXY_UNCONFIRMED: configured proxy but neither DNS listener nor DNAT was observed"
+                        fi ;;
+                    *)
+                        warn "MT_DNS_MODE_UNKNOWN: magitrickled is running but DNS interception mode cannot be confirmed (configured ${MT_DNS_MODE:-unknown})" ;;
+                esac
+                return 0 ;;
+        esac
     fi
     if [ "$_mt_state" -eq 1 ]; then
         warn "MT_RUNTIME_STOPPED: MagiTrickle init start returned success but magitrickled is not running after the bounded wait"
@@ -2529,6 +2755,94 @@ mt_confirm_after_start() {
     fi
     warn "MT_RUNTIME_UNKNOWN: magitrickled process state cannot be determined (pidof missing or restricted /proc); verify manually: pidof magitrickled"
     return 2
+}
+# Final checkpoint uses the same configured/observed/state model as the
+# post-start gate. In nfqueue mode the DNS listener is intentionally absent;
+# proxy (including 0.8.x) still requires a listener or DNAT, and UNKNOWN is
+# reported as UNKNOWN rather than as a proxy failure.
+mt_final_dns_check() {
+    magitrickle_dns_config
+    magitrickle_dns_observe
+    magitrickle_dns_state
+    case "$MT_DNS_STATE" in
+        CONFIRMED)
+            case "$MT_DNS_MODE" in
+                nfqueue)
+                    check_ok "MagiTrickle DNS interception confirmed: configured nfqueue; complete ${MT_CHAIN}DNSQ chain with NFQUEUE queue ${MT_NFQ_NUM} and a jump observed" ;;
+                proxy)
+                    if [ "$MT_DNS_LISTENER_RC" -eq 0 ]; then
+                        if [ "$MT_REMAP" = "true" ]; then
+                            check_ok "MagiTrickle DNS listener on port $_mt_dns_port confirmed; disableRemap53=true, DNAT intentionally off"
+                        else
+                            check_ok "MagiTrickle DNS listener on port $_mt_dns_port confirmed"
+                        fi
+                    elif [ "$MT_DNS_DNAT" -eq 1 ]; then
+                        check_ok "MagiTrickle DNS interception confirmed: configured proxy; port-53 DNAT observed"
+                    else
+                        check_ok "MagiTrickle DNS interception confirmed: configured proxy"
+                    fi ;;
+            esac ;;
+        CONFIGURED_ONLY)
+            case "$MT_DNS_MODE" in
+                nfqueue)
+                    check_warn "MT_DNSQ_INCOMPLETE: configured nfqueue but no complete observed ${MT_CHAIN}DNSQ chain with NFQUEUE queue ${MT_NFQ_NUM} and a jump; empty or residual chains do not prove interception" ;;
+                proxy)
+                    if [ "$MT_DNS_LISTENER_RC" -eq 1 ]; then
+                        if [ "$MT_REMAP" = "true" ]; then
+                            check_warn "MT_LISTENER_MISSING: configured proxy with disableRemap53=true but DNS listener on port $_mt_dns_port is not listening; DNAT is intentionally off"
+                        else
+                            check_warn "MT_LISTENER_MISSING: configured proxy but DNS listener on port $_mt_dns_port is not listening and no DNAT was observed"
+                        fi
+                    elif [ "$MT_DNS_LISTENER_RC" -eq 2 ]; then
+                        check_info "MagiTrickle DNS listener check skipped - neither netstat nor ss is available (configured proxy; effective mode not confirmed)"
+                    else
+                        check_warn "MT_DNS_PROXY_UNCONFIRMED: configured proxy but neither DNS listener nor DNAT was observed"
+                    fi ;;
+            esac ;;
+        MISMATCH)
+            check_warn "MT_DNS_MODE_MISMATCH: configured $MT_DNS_MODE but observed $MT_DNS_OBSERVED; neither state proves functional DNS routing" ;;
+        AMBIGUOUS)
+            check_warn "MT_DNS_MODE_AMBIGUOUS: both complete NFQUEUE evidence and proxy listener/DNAT evidence were observed; stale or mixed rules require review" ;;
+        OBSERVED_nfqueue)
+            check_ok "MagiTrickle DNS interception confirmed: configured auto; observed nfqueue: complete ${MT_CHAIN}DNSQ chain with NFQUEUE queue ${MT_NFQ_NUM} and a jump" ;;
+        OBSERVED_proxy)
+            if [ "$MT_DNS_LISTENER_RC" -eq 0 ]; then
+                if [ "$MT_REMAP" = "true" ]; then
+                    check_ok "MagiTrickle DNS listener on port $_mt_dns_port confirmed; disableRemap53=true, DNAT intentionally off"
+                else
+                    check_ok "MagiTrickle DNS listener on port $_mt_dns_port confirmed"
+                fi
+            elif [ "$MT_DNS_DNAT" -eq 1 ]; then
+                check_ok "MagiTrickle DNS interception confirmed: configured auto; observed proxy port-53 DNAT"
+            else
+                check_ok "MagiTrickle DNS interception confirmed: configured auto; observed proxy"
+            fi ;;
+        NONE)
+            check_warn "MT_DNS_MODE_UNCONFIRMED: configured auto but neither a complete ${MT_CHAIN}DNSQ NFQUEUE rule set nor a DNS listener/DNAT was observed" ;;
+        *)
+            case "$MT_DNS_MODE" in
+                nfqueue)
+                    if [ "$MT_DNS_NFQ_RC" -eq 1 ]; then
+                        check_warn "MT_DNSQ_INCOMPLETE: configured nfqueue but no complete observed ${MT_CHAIN}DNSQ chain with NFQUEUE queue ${MT_NFQ_NUM} and a jump"
+                    else
+                        check_info "MagiTrickle DNS interception check unavailable: configured nfqueue but NFQUEUE rules cannot be read; effective mode not confirmed"
+                    fi ;;
+                proxy)
+                    if [ "$MT_DNS_LISTENER_RC" -eq 1 ]; then
+                        if [ "$MT_REMAP" = "true" ]; then
+                            check_warn "MT_LISTENER_MISSING: configured proxy with disableRemap53=true but DNS listener on port $_mt_dns_port is not listening; DNAT is intentionally off"
+                        else
+                            check_warn "MT_LISTENER_MISSING: configured proxy but DNS listener on port $_mt_dns_port is not listening"
+                        fi
+                    elif [ "$MT_DNS_LISTENER_RC" -eq 2 ]; then
+                        check_info "MagiTrickle DNS listener check skipped - neither netstat nor ss is available (configured proxy; effective mode not confirmed)"
+                    else
+                        check_warn "MT_DNS_PROXY_UNCONFIRMED: configured proxy but neither DNS listener nor DNAT was observed"
+                    fi ;;
+                *)
+                    check_warn "MT_DNS_MODE_UNKNOWN: magitrickled is running but DNS interception mode cannot be confirmed (configured ${MT_DNS_MODE:-unknown})" ;;
+            esac ;;
+    esac
 }
 # END MAGITRICKLE RUNTIME STATE v1
 
@@ -2866,15 +3180,24 @@ mt_provision_install() {
         log "MagiTrickle already installed with matching Keenetic _kn architecture"
     else
         if [ "$_mt_repo_usable" -eq 1 ]; then
-            # With both generic and _kn feeds present, an unqualified
-            # "opkg install magitrickle" may not choose the Keenetic variant.
-            # Trust the feed only if its package metadata lists exactly one
-            # eligible architecture. Otherwise use pinned _kn artifacts.
-            _mt_candidates=$(opkg info magitrickle 2>/dev/null |
-                awk -F ': ' '$1 == "Architecture" { print $2 }') || _mt_candidates=""
-            if [ "$_mt_candidates" != "$MT_KN_ARCH" ]; then
-                warn "MagiTrickle OPKG candidate is missing/ambiguous/non-_kn; using pinned _kn backup instead"
+            # The official helper registers both the plain and the _kn feed,
+            # so "opkg info magitrickle" legitimately lists two stanzas
+            # (e.g. aarch64-3.10 and aarch64-3.10_kn). Ask opkg's own planner
+            # which package it would install: opkg selects by version first,
+            # then by architecture priority on equal versions. Require exactly
+            # one magitrickle IPK and require its architecture to be MT_KN_ARCH.
+            # A generic or ambiguous plan is refused before any package
+            # transaction; the pinned _kn fallback remains the safe path.
+            _mt_plan=$(opkg --noaction install magitrickle 2>&1) || _mt_plan=""
+            _mt_plan_ipk=$(printf '%s\n' "$_mt_plan" |
+                sed -n 's#.*/\(magitrickle_[^/]*\.ipk\).*#\1#p' | sort -u)
+            _mt_plan_count=$(printf '%s\n' "$_mt_plan_ipk" | sed '/^$/d' | wc -l | tr -d ' ')
+            if [ "$_mt_plan_count" -ne 1 ] ||
+               [ "${_mt_plan_ipk##*_entware_}" != "${MT_KN_ARCH}.ipk" ]; then
+                warn "MagiTrickle OPKG plan is missing/ambiguous/non-_kn; using pinned _kn backup instead"
                 _mt_repo_usable=0
+            else
+                log "MagiTrickle OPKG plan selects $_mt_plan_ipk"
             fi
         fi
         if [ "$_mt_repo_usable" -eq 1 ]; then
@@ -3602,19 +3925,9 @@ if opkg list-installed 2>/dev/null | grep -q "^magitrickle "; then
     fi
     # FIELD (MagiTrickle runtime gate): package/init-script presence is not runtime proof. The old
     # outcome could claim success while magitrickled was already stopped.
-    magitrickle_dns_port
     if mt_runtime_state; then
         check_ok "MagiTrickle process running (magitrickled PID(s):$MT_PIDS; process check only, not DNS/Netfilter functional health)"
-        if magitrickle_dns_listening; then
-            check_ok "MagiTrickle DNS listener on port $_mt_dns_port confirmed"
-        else
-            _mt_listen=$?
-            if [ "$_mt_listen" -eq 2 ]; then
-                check_info "MagiTrickle DNS listener check skipped - neither netstat nor ss is available"
-            else
-                check_warn "MT_LISTENER_MISSING: MagiTrickle DNS port $_mt_dns_port is not listening - daemon may still be initializing or the config changed; check with Doctor (MagiTrickle section)"
-            fi
-        fi
+        mt_final_dns_check
     else
         _mt_final_state=$?
         if [ "$_mt_final_state" -eq 1 ]; then

@@ -2,7 +2,7 @@
 
 Установка **[Mihomo](https://github.com/MetaCubeX/mihomo) + [MagiTrickle](https://magitrickle.dev/)** на Keenetic с Entware: прокси и маршруты через Mihomo, DNS- и доменные правила через MagiTrickle.
 
-**Core stable:** [v1.8.10 — защищённая доставка скриптов и MagiTrickle `_kn`](docs/releases/v1.8.10.md). KAS Web beta.9 выпускается отдельно.
+**Core stable:** [v1.8.11 — MagiTrickle `0.9.0 _kn` и mode-aware диагностика](docs/releases/v1.8.11.md). KAS Web beta.10 выпускается отдельно.
 
 [English](docs/EN/README.md)
 

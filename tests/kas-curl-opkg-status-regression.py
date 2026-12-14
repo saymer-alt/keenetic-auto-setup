@@ -70,11 +70,14 @@ class OpkgParserTests(unittest.TestCase):
         for shell in self.test_shells:
             for package in ("curl", "libcurl"):
                 for version in ("8.23.0-1", "8.15.0-2"):
-                    with self.subTest(shell=shell, package=package, version=version):
-                        out = self.call(shell, package,
-                                        record(package, version))
-                        self.assertEqual(out.returncode, 0, out.stderr)
-                        self.assertEqual(out.stdout.strip(), version)
+                    for state in ("install ok installed",
+                                  "install user installed"):
+                        with self.subTest(shell=shell, package=package,
+                                          version=version, state=state):
+                            out = self.call(shell, package,
+                                            record(package, version, state))
+                            self.assertEqual(out.returncode, 0, out.stderr)
+                            self.assertEqual(out.stdout.strip(), version)
 
     def test_malformed_status_never_treated_as_installed(self):
         valid = record()
@@ -86,6 +89,8 @@ class OpkgParserTests(unittest.TestCase):
             "wrong-package": record(name="other"),
             "not-installed": record(state="deinstall ok config-files"),
             "hold-without-installed-ok": record(state="install hold installed"),
+            "user-unpacked": record(state="install user unpacked"),
+            "ok-unpacked": record(state="install ok unpacked"),
             "duplicate-version": valid + "Version: 8.23.0-1\n",
             "duplicate-package": valid + "Package: curl\n",
             "duplicate-status": valid + "Status: install ok installed\n",

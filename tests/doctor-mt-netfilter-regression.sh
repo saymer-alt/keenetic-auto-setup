@@ -314,4 +314,230 @@ printf '%s\n' "$out" | grep -Fq 'chains=unknown' || fail_test 'absent tools must
 printf '%s\n' "$out" | grep -Fq 'iptables not available' || fail_test 'absent note missing'
 printf '%s\n' "$out" | grep -Eq '^\[WARN\]' && fail_test 'absent tools must not warn'
 
+
+# --- I: 0.9.0 nfqueue mode has no DNAT and no listener; DNSQ is the mechanism ---
+cat > "$TMP/runner-nfq.sh" <<'SH'
+#!/bin/sh
+set -eu
+MT_CFG=$1
+MT_PROCS=$2
+MT_REMAP=false
+MT_CHAIN="MT_"
+MT_IPSET_PREFIX="mt_"
+MT_DNS_PORT=3553
+MT_DNS_MODE=nfqueue
+MT_NFQ_NUM=3553
+info() { printf '[INFO] %s\n' "$1"; }
+warn() { printf '[WARN] %s\n' "$1"; }
+is_num() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+iptables() {
+    case "$2" in
+        mangle) printf -- '-P POSTROUTING ACCEPT\n-N MT_DNSQ\n-A POSTROUTING -p udp --dport 53 -j MT_DNSQ\n-A MT_DNSQ -j NFQUEUE --queue-num 3553 --queue-bypass\n' ;;
+        nat) printf -- '-P PREROUTING ACCEPT\n' ;;
+    esac
+}
+ipset() { printf ''; }
+ip() { printf ''; }
+. "$TMP_DIR/groups.sh"
+. "$TMP_DIR/effective.sh"
+SH
+out=$(TMP_DIR="$TMP" sh "$TMP/runner-nfq.sh" "$TMP/se.yaml" 1)
+printf '%s\n' "$out" | grep -Fq 'DNSQ' || fail_test 'nfqueue DNSQ rules not inventoried'
+printf '%s\n' "$out" | grep -Fq 'nfqueue' || fail_test 'nfqueue effective mode not reported'
+if printf '%s\n' "$out" | grep -Fq 'clients may be bypassing MagiTrickle DNS'; then fail_test 'nfqueue mode produced a false DNAT warning'; fi
+
+# --- J: auto mode with DNSQ rules is inferred as nfqueue, not a proxy failure ---
+cat > "$TMP/runner-auto-nfq.sh" <<'SH'
+#!/bin/sh
+set -eu
+MT_CFG=$1
+MT_PROCS=$2
+MT_REMAP=false
+MT_CHAIN="MT_"
+MT_IPSET_PREFIX="mt_"
+MT_DNS_PORT=3553
+MT_DNS_MODE=auto
+MT_NFQ_NUM=3553
+info() { printf '[INFO] %s\n' "$1"; }
+warn() { printf '[WARN] %s\n' "$1"; }
+is_num() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+iptables() {
+    case "$2" in
+        mangle) printf -- '-P POSTROUTING ACCEPT\n-N MT_DNSQ\n-A POSTROUTING -p udp --dport 53 -j MT_DNSQ\n-A MT_DNSQ -j NFQUEUE --queue-num 3553 --queue-bypass\n' ;;
+        nat) printf -- '-P PREROUTING ACCEPT\n' ;;
+    esac
+}
+ipset() { printf ''; }
+ip() { printf ''; }
+. "$TMP_DIR/groups.sh"
+. "$TMP_DIR/effective.sh"
+SH
+out=$(TMP_DIR="$TMP" sh "$TMP/runner-auto-nfq.sh" "$TMP/se.yaml" 1)
+printf '%s\n' "$out" | grep -Fq 'nfqueue' || fail_test 'auto mode did not infer nfqueue from DNSQ'
+if printf '%s\n' "$out" | grep -Fq 'clients may be bypassing MagiTrickle DNS'; then fail_test 'auto/nfqueue produced a false DNAT warning'; fi
+
+# --- I2: bare/residual MT_DNSQ chain is not effective NFQUEUE evidence ---
+cat > "$TMP/runner-nfq-empty.sh" <<'SH'
+#!/bin/sh
+set -eu
+MT_CFG=$1
+MT_PROCS=$2
+MT_REMAP=false
+MT_CHAIN="MT_"
+MT_IPSET_PREFIX="mt_"
+MT_DNS_PORT=3553
+MT_DNS_MODE=nfqueue
+MT_NFQ_NUM=3553
+info() { printf '[INFO] %s\n' "$1"; }
+warn() { printf '[WARN] %s\n' "$1"; }
+is_num() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+iptables() {
+    case "$2" in
+        mangle) printf -- '-P POSTROUTING ACCEPT\n-N MT_DNSQ\n-A POSTROUTING -p udp --dport 53 -j MT_DNSQ\n' ;;
+        nat) printf -- '-P PREROUTING ACCEPT\n' ;;
+    esac
+}
+ipset() { printf ''; }
+ip() { printf ''; }
+. "$TMP_DIR/groups.sh"
+. "$TMP_DIR/effective.sh"
+SH
+out=$(TMP_DIR="$TMP" sh "$TMP/runner-nfq-empty.sh" "$TMP/se.yaml" 1)
+printf '%s\n' "$out" | grep -Fq 'configured=nfqueue observed=none state=CONFIGURED_ONLY' || fail_test 'bare DNSQ chain was not classified CONFIGURED_ONLY'
+printf '%s\n' "$out" | grep -Fq 'bare or residual chain is not effective interception' || fail_test 'bare DNSQ chain not warned'
+printf '%s\n' "$out" | grep -Fq 'observed=nfqueue' && fail_test 'bare DNSQ chain falsely reported as observed nfqueue'
+
+# --- I3: NFQUEUE target with a different queue number is not confirmation ---
+cat > "$TMP/runner-nfq-wrongq.sh" <<'SH'
+#!/bin/sh
+set -eu
+MT_CFG=$1
+MT_PROCS=$2
+MT_REMAP=false
+MT_CHAIN="MT_"
+MT_IPSET_PREFIX="mt_"
+MT_DNS_PORT=3553
+MT_DNS_MODE=nfqueue
+MT_NFQ_NUM=3553
+info() { printf '[INFO] %s\n' "$1"; }
+warn() { printf '[WARN] %s\n' "$1"; }
+is_num() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+iptables() {
+    case "$2" in
+        mangle) printf -- '-N MT_DNSQ\n-A POSTROUTING -p udp --dport 53 -j MT_DNSQ\n-A MT_DNSQ -j NFQUEUE --queue-num 3554\n' ;;
+        nat) printf -- '-P PREROUTING ACCEPT\n' ;;
+    esac
+}
+ipset() { printf ''; }
+ip() { printf ''; }
+. "$TMP_DIR/groups.sh"
+. "$TMP_DIR/effective.sh"
+SH
+out=$(TMP_DIR="$TMP" sh "$TMP/runner-nfq-wrongq.sh" "$TMP/se.yaml" 1)
+printf '%s\n' "$out" | grep -Fq 'configured=nfqueue observed=none state=CONFIGURED_ONLY' || fail_test 'wrong queue was not classified CONFIGURED_ONLY'
+printf '%s\n' "$out" | grep -Fq 'observed=nfqueue' && fail_test 'wrong queue falsely reported as observed nfqueue'
+
+# --- K: disableRemap53=true, no DNAT, listener present: proxy observed, no false warning ---
+cat > "$TMP/runner-remap-listener.sh" <<'SH'
+#!/bin/sh
+set -eu
+MT_CFG=$1
+MT_PROCS=$2
+MT_REMAP=true
+MT_CHAIN="MT_"
+MT_IPSET_PREFIX="mt_"
+MT_DNS_PORT=3553
+MT_DNS_MODE=proxy
+MT_NFQ_NUM=3553
+info() { printf '[INFO] %s\n' "$1"; }
+warn() { printf '[WARN] %s\n' "$1"; }
+is_num() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+iptables() {
+    case "$2" in
+        mangle) printf -- '-P POSTROUTING ACCEPT\n' ;;
+        nat) printf -- '-P PREROUTING ACCEPT\n' ;;
+    esac
+}
+port_listening() { PL_RC=0; }
+udp_listening() { UL_RC=0; }
+ipset() { printf ''; }
+ip() { printf ''; }
+. "$TMP_DIR/groups.sh"
+. "$TMP_DIR/effective.sh"
+SH
+out=$(TMP_DIR="$TMP" sh "$TMP/runner-remap-listener.sh" "$TMP/se.yaml" 1)
+printf '%s\n' "$out" | grep -Fq 'configured=proxy observed=proxy state=CONFIRMED' || fail_test 'remap=true listener was not observed as proxy'
+printf '%s\n' "$out" | grep -Fq 'DNAT is intentionally off' || fail_test 'remap=true explanation missing'
+if printf '%s\n' "$out" | grep -Fq 'clients may be bypassing MagiTrickle DNS'; then fail_test 'remap=true listener produced a false bypass warning'; fi
+
+# --- K2: disableRemap53=true, no DNAT, listener absent: no false DNAT warning ---
+cat > "$TMP/runner-remap-nolistener.sh" <<'SH'
+#!/bin/sh
+set -eu
+MT_CFG=$1
+MT_PROCS=$2
+MT_REMAP=true
+MT_CHAIN="MT_"
+MT_IPSET_PREFIX="mt_"
+MT_DNS_PORT=3553
+MT_DNS_MODE=proxy
+MT_NFQ_NUM=3553
+info() { printf '[INFO] %s\n' "$1"; }
+warn() { printf '[WARN] %s\n' "$1"; }
+is_num() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+iptables() {
+    case "$2" in
+        mangle) printf -- '-P POSTROUTING ACCEPT\n' ;;
+        nat) printf -- '-P PREROUTING ACCEPT\n' ;;
+    esac
+}
+port_listening() { PL_RC=1; }
+udp_listening() { UL_RC=1; }
+ipset() { printf ''; }
+ip() { printf ''; }
+. "$TMP_DIR/groups.sh"
+. "$TMP_DIR/effective.sh"
+SH
+out=$(TMP_DIR="$TMP" sh "$TMP/runner-remap-nolistener.sh" "$TMP/se.yaml" 1)
+printf '%s\n' "$out" | grep -Fq 'configured=proxy observed=none state=CONFIGURED_ONLY' || fail_test 'remap=true missing listener was not CONFIGURED_ONLY'
+printf '%s\n' "$out" | grep -Fq 'DNAT is intentionally off' || fail_test 'remap=true missing-listener explanation absent'
+if printf '%s\n' "$out" | grep -Fq 'clients may be bypassing MagiTrickle DNS'; then fail_test 'remap=true missing listener produced a false DNAT warning'; fi
+
+# --- L: configured nfqueue full evidence is CONFIRMED; auto is OBSERVED_nfqueue ---
+out=$(TMP_DIR="$TMP" sh "$TMP/runner-nfq.sh" "$TMP/se.yaml" 1)
+printf '%s\n' "$out" | grep -Fq 'configured=nfqueue observed=nfqueue state=CONFIRMED' || fail_test 'full nfqueue evidence not CONFIRMED'
+out=$(TMP_DIR="$TMP" sh "$TMP/runner-auto-nfq.sh" "$TMP/se.yaml" 1)
+printf '%s\n' "$out" | grep -Fq 'configured=auto observed=nfqueue state=OBSERVED_nfqueue' || fail_test 'auto nfqueue evidence not OBSERVED_nfqueue'
+
+# --- M: busy xtables must not claim observed nfqueue ---
+out=$(run_mode "$TMP/se.yaml" 1 false busy)
+printf '%s\n' "$out" | grep -Fq 'state=UNKNOWN' || fail_test 'busy state not UNKNOWN'
+printf '%s\n' "$out" | grep -Fq 'observed=nfqueue' && fail_test 'busy state falsely observed nfqueue'
+
+
+# --- N: legacy MagiTrickle config without mode/nfqueue follows 0.9 defaults ---
+awk '/# BEGIN DOCTOR MT DNS CONFIG v1/ { on=1 } on { print } /# END DOCTOR MT DNS CONFIG v1/ { exit }' "$DOCTOR" > "$TMP/dns-config.sh"
+[ -s "$TMP/dns-config.sh" ] || fail_test 'Doctor DNS config block not extracted'
+sh -n "$TMP/dns-config.sh"
+cat > "$TMP/legacy.yaml" <<'YAML'
+app:
+  dnsProxy:
+    host:
+      address: "[::]"
+      port: 3553
+YAML
+cat > "$TMP/runner-dns-config.sh" <<'SH'
+#!/bin/sh
+set -eu
+MT_VER=$1
+MT_CFG=$2
+is_num() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+. "$TMP_DIR/dns-config.sh"
+printf 'mode=%s nfq=%s port=%s\n' "$MT_DNS_MODE" "$MT_NFQ_NUM" "$MT_DNS_PORT"
+SH
+out=$(TMP_DIR="$TMP" sh "$TMP/runner-dns-config.sh" 0.8.2-2 "$TMP/legacy.yaml")
+printf '%s\n' "$out" | grep -Fq 'mode=proxy nfq=3553 port=3553' || fail_test '0.8 legacy config did not stay proxy'
+out=$(TMP_DIR="$TMP" sh "$TMP/runner-dns-config.sh" 0.9.0-1 "$TMP/legacy.yaml")
+printf '%s\n' "$out" | grep -Fq 'mode=auto nfq=3553 port=3553' || fail_test '0.9 legacy config did not use auto/3553 defaults'
+
 echo '[OK] Doctor MT group semantics and effective netfilter regression passed'
