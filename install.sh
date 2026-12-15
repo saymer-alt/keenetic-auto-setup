@@ -2601,8 +2601,10 @@ magitrickle_dns_observe() {
     MT_DNS_NFQ_RC=2
     MT_DNS_LISTENER_RC=2
     MT_DNS_DNAT=0
-    magitrickle_dnsq_observed; MT_DNS_NFQ_RC=$?
-    magitrickle_dns_listening; MT_DNS_LISTENER_RC=$?
+    # Nonzero probe statuses are observations, not fatal installer errors.
+    # Capture them in conditional context: the final self-check runs under set -e.
+    if magitrickle_dnsq_observed; then MT_DNS_NFQ_RC=0; else MT_DNS_NFQ_RC=$?; fi
+    if magitrickle_dns_listening; then MT_DNS_LISTENER_RC=0; else MT_DNS_LISTENER_RC=$?; fi
     _mt_nat_rc=1
     if command -v iptables >/dev/null 2>&1; then
         _mt_nat=$(iptables -t nat -S 2>/dev/null) && _mt_nat_rc=0 || _mt_nat_rc=1

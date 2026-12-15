@@ -396,7 +396,8 @@ def main():
         # like the installer's final checkpoint would call them.
         cfg_legacy = lab / 'config-legacy-082.yaml'
         cfg_legacy.write_text('app:\n  dnsProxy:\n    host:\n      port: 3553\n')
-        final_prelude = base + (
+        # The real final checkpoint is called directly under install.sh's set -e.
+        final_prelude = 'set -e\n' + base + (
             'check_ok() { echo "[ok] $1"; }\n'
             'check_warn() { echo "[WARN] $1"; }\n'
             'check_info() { echo "[info] $1"; }\n'
@@ -406,6 +407,19 @@ def main():
         final_proxy = final_prelude + 'MT_CFG_PATH=%s\n' % cfg_proxy
         final_proxy_remap = final_prelude + 'MT_CFG_PATH=%s\n' % cfg_proxy_remap
         final_legacy = final_prelude + 'MT_PKG_VER=0.8.2-2\nMT_CFG_PATH=%s\n' % cfg_legacy
+
+        # Direct calls, not if/|| contexts that suppress errexit inside a
+        # function. Preserve all three probe states and reach the next step.
+        for nfq_rc in (0, 1, 2):
+            for listener_rc in (0, 1, 2):
+                check('final observe under errexit: nfqueue=%d listener=%d' %
+                      (nfq_rc, listener_rc),
+                      final_auto +
+                      'magitrickle_dnsq_observed() { return %d; }\n' % nfq_rc +
+                      'magitrickle_dns_listening() { return %d; }\n' % listener_rc +
+                      'magitrickle_dns_config\nmagitrickle_dns_observe\n'
+                      'printf "RC=%s/%s DONE\\n" "$MT_DNS_NFQ_RC" "$MT_DNS_LISTENER_RC"\n',
+                      0, must=['RC=%d/%d DONE' % (nfq_rc, listener_rc)])
 
         check('final: explicit nfqueue never requires the absent listener',
               final_nfq + 'magitrickle_dnsq_observed() { return 0; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
