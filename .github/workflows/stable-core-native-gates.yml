@@ -27,9 +27,9 @@ jobs:
   native-1:
     name: Native KAS lifecycle 1/3
     if: github.event.pull_request.head.repo.full_name == 'saymer-alt/keenetic-auto-setup'
-    uses: saymer-alt/router-emulator/.github/workflows/ported-entware-kas.yml@8924391d46f10ddf5c12704a3ee7fc918c03d2f2
+    uses: saymer-alt/router-emulator/.github/workflows/ported-entware-kas.yml@aabe4b3223a23d20b8706f270a0704ac0a41b888
     with:
-      emulator_ref: 8924391d46f10ddf5c12704a3ee7fc918c03d2f2
+      emulator_ref: aabe4b3223a23d20b8706f270a0704ac0a41b888
       kas_ref: ${{ github.event.pull_request.head.sha }}
       stage: kas
 
@@ -37,9 +37,9 @@ jobs:
     name: Native KAS lifecycle 2/3
     needs: native-1
     if: github.event.pull_request.head.repo.full_name == 'saymer-alt/keenetic-auto-setup'
-    uses: saymer-alt/router-emulator/.github/workflows/ported-entware-kas.yml@8924391d46f10ddf5c12704a3ee7fc918c03d2f2
+    uses: saymer-alt/router-emulator/.github/workflows/ported-entware-kas.yml@aabe4b3223a23d20b8706f270a0704ac0a41b888
     with:
-      emulator_ref: 8924391d46f10ddf5c12704a3ee7fc918c03d2f2
+      emulator_ref: aabe4b3223a23d20b8706f270a0704ac0a41b888
       kas_ref: ${{ github.event.pull_request.head.sha }}
       stage: kas
 
@@ -47,8 +47,8 @@ jobs:
     name: Native KAS lifecycle 3/3
     needs: native-2
     if: github.event.pull_request.head.repo.full_name == 'saymer-alt/keenetic-auto-setup'
-    uses: saymer-alt/router-emulator/.github/workflows/ported-entware-kas.yml@8924391d46f10ddf5c12704a3ee7fc918c03d2f2
+    uses: saymer-alt/router-emulator/.github/workflows/ported-entware-kas.yml@aabe4b3223a23d20b8706f270a0704ac0a41b888
     with:
-      emulator_ref: 8924391d46f10ddf5c12704a3ee7fc918c03d2f2
+      emulator_ref: aabe4b3223a23d20b8706f270a0704ac0a41b888
       kas_ref: ${{ github.event.pull_request.head.sha }}
       stage: kas
