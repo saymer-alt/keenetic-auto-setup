@@ -83,7 +83,7 @@ Development C6: каждый parser выбирает ровно один URL с 
    `opkg install mihomo` из настроенного Entware feed.
 
 При установке опубликованного в `entware-go:latest` пакета
-`mihomo 1.19.34-3` его init — `S28mihomo`. Наличие уже установленного
+`mihomo 1.19.35-3` его init — `S28mihomo`. Наличие уже установленного
 бинарника **отменяет этот пакетный путь**: повторный `install.sh` не мигрирует
 старый `S99mihomo` на `S28mihomo`; транзакционный бинарный
 `update-mihomo.sh` тоже не меняет init/OPKG-метаданные. Это разные

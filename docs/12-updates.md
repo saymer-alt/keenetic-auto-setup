@@ -165,7 +165,7 @@ curl -fSsL https://raw.githubusercontent.com/saymer-alt/keenetic-auto-setup/stab
 
 С 19.11.2026 в явном GitHub-теге
 [`saymer-alt/entware-go:latest`](https://github.com/saymer-alt/entware-go/releases/tag/latest)
-опубликован проверенный комплект `mihomo 1.19.34-3` для шести вариантов
+опубликован проверенный комплект `mihomo 1.19.35-3` для шести вариантов
 архитектур: пакетный init теперь называется `S28mihomo` вместо `S99mihomo`.
 Предыдущий комплект `1.19.34-2` (S99) сохранён
 [отдельно для отката](https://github.com/saymer-alt/entware-go/releases/tag/mihomo-1.19.34-2).
@@ -174,7 +174,7 @@ curl -fSsL https://raw.githubusercontent.com/saymer-alt/keenetic-auto-setup/stab
 
 - **Новая установка KAS**, когда Mihomo ещё нет: `install.sh` скачивает
   архитектурный IPK из *явного* тега `latest` и передаёт его `opkg install`.
-  При успешной установке пакета `1.19.34-3` появляется пакетный
+  При успешной установке пакета `1.19.35-3` появляется пакетный
   `S28mihomo`. Если сработал резервный Entware-feed, конкретная ревизия
   пакета и init могут отличаться — это необходимо проверить.
 - **Повторный запуск `install.sh`** при уже установленном Mihomo:
