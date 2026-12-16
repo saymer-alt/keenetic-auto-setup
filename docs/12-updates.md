@@ -163,10 +163,11 @@ curl -fSsL https://raw.githubusercontent.com/saymer-alt/keenetic-auto-setup/stab
 
 ### Mihomo S28: обновление бинарника не равно обновлению IPK
 
-С 19.11.2026 в явном GitHub-теге
+Пакетный путь в явном GitHub-теге
 [`saymer-alt/entware-go:latest`](https://github.com/saymer-alt/entware-go/releases/tag/latest)
-опубликован проверенный комплект `mihomo 1.19.35-3` для шести вариантов
-архитектур: пакетный init теперь называется `S28mihomo` вместо `S99mihomo`.
+использует init `S28mihomo` вместо `S99mihomo` (переход выполнен 19.11.2026 с
+комплектом `1.19.34-3`; на 2026-12-16 актуальный проверенный комплект —
+`mihomo 1.19.35-3` для шести вариантов архитектур).
 Предыдущий комплект `1.19.34-2` (S99) сохранён
 [отдельно для отката](https://github.com/saymer-alt/entware-go/releases/tag/mihomo-1.19.34-2).
 
