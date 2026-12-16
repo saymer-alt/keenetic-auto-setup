@@ -319,5 +319,106 @@ class FragmentStructure(unittest.TestCase):
         self.assertIn('pkg_is_installed magitrickle && return 1', FALLBACK)
 
 
+class ProvisionCandidateSelection(unittest.TestCase):
+    """The official feed may list both the generic and the _kn stanza.
+
+    opkg selects by version first and by architecture priority on equal
+    versions. The installer must let opkg choose, then verify the planned
+    package is the Keenetic _kn one; a generic plan is never installed.
+    """
+
+    def run_provision(self, info, plan, arches):
+        with tempfile.TemporaryDirectory() as d:
+            lab = Path(d)
+            init = lab / 'opt/etc/init.d/S99magitrickle'
+            init.parent.mkdir(parents=True)
+            init.write_text('#!/bin/sh\nexit 0\n')
+            init.chmod(0o755)
+            provision = PROVISION.replace(
+                '/opt/etc/init.d/S99magitrickle',
+                '$LAB/opt/etc/init.d/S99magitrickle')
+            code = r"""
+set -eu
+LAB=$TEST_TMP
+TRACE=$LAB/trace
+: > "$TRACE"
+log() { printf 'log:%s\n' "$1" >> "$TRACE"; }
+warn() { printf 'warn:%s\n' "$1" >> "$TRACE"; }
+err() { printf 'err:%s\n' "$1" >> "$TRACE"; exit 77; }
+opkg_repo_snapshot() { printf 'SNAP\n'; }
+download_small_file_bounded() { printf '#!/bin/sh\nexit 0\n' > "$2"; }
+retry() { "$@"; }
+pkg_is_installed() { [ -f "$LAB/installed" ]; }
+opkg() {
+    case "$1" in
+        info) printf '%s' "$TEST_INFO" ;;
+        --noaction)
+            case "$2" in install) printf '%s' "$TEST_PLAN" ;; *) return 1 ;; esac ;;
+        install)
+            printf 'install:%s\n' "$2" >> "$TRACE"
+            printf '%s\n' "$TEST_KN_ARCH" > "$LAB/installed" ;;
+        print-architecture) printf '%s' "$TEST_ARCHES" ;;
+        *) return 1 ;;
+    esac
+}
+kas_package_was_absent() { return 1; }
+kas_ledger_record() { return 0; }
+magitrickle_dns_port() { :; }
+mt_confirm_after_start() { :; }
+MT_CFG_PATH="$LAB/config.yaml"
+MT_KN_ARCH="$TEST_KN_ARCH"
+MAGITRICKLE_REPO_STAGE="$LAB/helper.sh"
+""" + FALLBACK + '\n' + provision + r"""
+mt_verify_installed_kn() { [ -f "$LAB/installed" ] && grep -q "$TEST_KN_ARCH" "$LAB/installed"; }
+mt_verified_kn_fallback() { printf 'FALLBACK\n' >> "$TRACE"; return 1; }
+mt_provision_install
+"""
+            env = dict(os.environ, TEST_TMP=str(lab), TEST_INFO=info,
+                       TEST_PLAN=plan, TEST_ARCHES=arches,
+                       TEST_KN_ARCH='aarch64-3.10_kn')
+            r = subprocess.run(['sh', '-s'], input=code, text=True, env=env,
+                               capture_output=True, timeout=30)
+            trace = (lab / 'trace').read_text()
+            return r.returncode, trace, r.stdout + r.stderr
+
+    INFO_TWO = (
+        'Package: magitrickle\nVersion: 0.9.0-1\n'
+        'Architecture: aarch64-3.10\n\n'
+        'Package: magitrickle\nVersion: 0.9.0-1\n'
+        'Architecture: aarch64-3.10_kn\n')
+    PLAN_KN = ('Downloading https://bin.magitrickle.dev/packages/entware/'
+               'aarch64-3.10_kn/magitrickle_0.9.0-1_entware_aarch64-3.10_kn.ipk\n')
+    PLAN_GENERIC = ('Downloading https://bin.magitrickle.dev/packages/entware/'
+                    'aarch64-3.10/magitrickle_0.9.0-1_entware_aarch64-3.10.ipk\n')
+    ARCHES = ('arch all 100\narch aarch64-3.10 50\n'
+              'arch aarch64-3.10_kn 51\n')
+
+    def test_two_equal_candidates_install_the_kn_plan(self):
+        rc, trace, out = self.run_provision(self.INFO_TWO, self.PLAN_KN,
+                                            self.ARCHES)
+        self.assertEqual(rc, 0, out + trace)
+        self.assertIn('install:magitrickle', trace)
+        self.assertNotIn('FALLBACK', trace)
+
+    def test_generic_newer_plan_is_refused_before_install(self):
+        info = self.INFO_TWO.replace(
+            'Version: 0.9.0-1\nArchitecture: aarch64-3.10\n',
+            'Version: 0.9.1-1\nArchitecture: aarch64-3.10\n')
+        rc, trace, out = self.run_provision(info, self.PLAN_GENERIC,
+                                            self.ARCHES)
+        self.assertEqual(rc, 77, out + trace)
+        self.assertIn('FALLBACK', trace)
+        self.assertNotIn('install:', trace)
+
+    def test_only_generic_plan_is_refused(self):
+        info = ('Package: magitrickle\nVersion: 0.9.0-1\n'
+                'Architecture: aarch64-3.10\n')
+        rc, trace, out = self.run_provision(info, self.PLAN_GENERIC,
+                                            self.ARCHES)
+        self.assertEqual(rc, 77, out + trace)
+        self.assertIn('FALLBACK', trace)
+        self.assertNotIn('install:', trace)
+
+
 if __name__ == "__main__":
     unittest.main()

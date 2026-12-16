@@ -22,6 +22,7 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import shlex
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,6 +102,20 @@ def main():
                    'even after 300 s', 'no startup loop is running'):
         assert needle in _cp, \
             'checkpoint must keep the guarded manual-start explanation: %s' % needle
+    # KAS1811-04A: the final checkpoint must use the same mode-aware DNS
+    # decision as the post-start gate. It must not fall back to an
+    # unconditional listener check (which falsely warns in nfqueue mode),
+    # while the process/UNKNOWN branches stay in place.
+    _final_start = text.index('# MagiTrickle\nif opkg list-installed')
+    _final_end = text.index('# S00ubifs', _final_start)
+    _final_mt = text[_final_start:_final_end]
+    assert 'mt_final_dns_check' in _final_mt, \
+        'final MagiTrickle checkpoint must call the mode-aware DNS check'
+    assert 'if magitrickle_dns_listening' not in _final_mt, \
+        'final checkpoint must not unconditionally require a DNS listener'
+    assert 'if mt_runtime_state; then' in _final_mt
+    assert 'MT_RUNTIME_STOPPED' in _final_mt and 'MT_RUNTIME_UNKNOWN' in _final_mt, \
+        'final checkpoint must preserve process STOPPED/UNKNOWN handling'
     count = 0
     shells_list = shells()
     assert shells_list, 'no POSIX shell found to run the regression'
@@ -232,6 +247,35 @@ def main():
         check('listener: no tool -> skip(2)',
               base + 'PATH=/nonexistent-mt-shim\n_mt_dns_port=3553\nmagitrickle_dns_listening\n', 2)
 
+    # NFQUEUE evidence must be complete: chain definition, NFQUEUE target
+    # with the configured queue number, and a jump into the chain. A bare or
+    # residual chain is not effective interception.
+    for label, dump, want in (
+            ('full chain+target+jump', '-N MT_DNSQ\n-A POSTROUTING -p udp --dport 53 -j MT_DNSQ\n-A MT_DNSQ -j NFQUEUE --queue-num 3553 --queue-bypass\n', 0),
+            ('empty chain with jump', '-N MT_DNSQ\n-A POSTROUTING -j MT_DNSQ\n', 1),
+            ('target without jump', '-N MT_DNSQ\n-A MT_DNSQ -j NFQUEUE --queue-num 3553\n', 1),
+            ('wrong queue number', '-N MT_DNSQ\n-A POSTROUTING -j MT_DNSQ\n-A MT_DNSQ -j NFQUEUE --queue-num 3554\n', 1),
+            ('residual lookalike chain', '-N MT_DNSQ2\n', 1),
+            ('iptables unreadable', '', 2)):
+        if label == 'iptables unreadable':
+            script = base + 'iptables() { return 1; }\nMT_CHAIN=MT_\nMT_NFQ_NUM=3553\nmagitrickle_dnsq_observed\necho "rc=$?"\n'
+        else:
+            script = (base + 'iptables() { printf %s ' + shlex.quote(dump) +
+                      '; }\nMT_CHAIN=MT_\nMT_NFQ_NUM=3553\n'
+                      'magitrickle_dnsq_observed\necho "rc=$?"\n')
+        check('dnsq evidence: %s' % label, script, 0, must=['rc=%d' % want])
+
+    # Upstream 0.9.0 loads a legacy config into DefaultAppConfig, so a missing
+    # mode becomes auto and a missing nfqueue keeps queueNum 3553. 0.8.x has
+    # no mode and remains proxy-only.
+    with tempfile.TemporaryDirectory(prefix='mt-oldcfg-') as directory:
+        cfg = Path(directory) / 'config.yaml'
+        cfg.write_text('app:\n  dnsProxy:\n    host:\n      port: 3553\n')
+        for ver, mode in (('0.8.2-2', 'proxy'), ('0.9.0-1', 'auto')):
+            check('legacy config MT %s -> %s' % (ver, mode),
+                  base + 'MT_PKG_VER=%s\nMT_CFG_PATH=%s\nmagitrickle_dns_config\necho "mode=$MT_DNS_MODE nfq=$MT_NFQ_NUM"\n' % (ver, cfg),
+                  0, must=['mode=%s nfq=3553' % mode])
+
     # Post-start confirmation: every outcome reported, no second start ever.
     # The single managed start is simulated once in the prelude (the init
     # fixture counts its invocations, reset per scenario), so every scenario
@@ -273,6 +317,162 @@ def main():
               prelude + 'mt_wait_runtime() { return 1; }\nmt_confirm_after_start || true\nmt_confirm_after_start || true\n' + calls,
               0, must=['MT_RUNTIME_STOPPED', 'MT_RUNTIME_ASYNC', 'calls=1'],
               absent=['installed and started'])
+
+        # MagiTrickle 0.9.0: mode nfqueue has no DNS proxy listener and no
+        # DNAT; the 3553 value is the NFQUEUE number. A missing listener is
+        # expected and must not be reported as a failure. mode auto uses the
+        # same rule evidence to decide which mechanism is actually active.
+        cfg_nfq = lab / 'config-nfq.yaml'
+        cfg_nfq.write_text(
+            'app:\n'
+            '  dnsProxy:\n'
+            '    mode: nfqueue\n'
+            '    nfqueue:\n'
+            '      queueNum: 3553\n'
+            '    host:\n'
+            '      port: 3553\n')
+        cfg_auto = lab / 'config-auto.yaml'
+        cfg_auto.write_text(
+            'app:\n'
+            '  dnsProxy:\n'
+            '    mode: auto\n'
+            '    nfqueue:\n'
+            '      queueNum: 3553\n'
+            '    host:\n'
+            '      port: 3553\n')
+        cfg_proxy = lab / 'config-proxy.yaml'
+        cfg_proxy.write_text(
+            'app:\n'
+            '  dnsProxy:\n'
+            '    mode: proxy\n'
+            '    host:\n'
+            '      port: 3553\n')
+        prelude_nfq = prelude + 'MT_CFG_PATH=%s\n' % cfg_nfq
+        prelude_auto = prelude + 'MT_CFG_PATH=%s\n' % cfg_auto
+        prelude_proxy = prelude + 'MT_CFG_PATH=%s\n' % cfg_proxy
+
+        check('confirm: explicit nfqueue mode does not require a listener',
+              prelude_nfq + 'mt_wait_runtime() { return 0; }\nmagitrickle_dnsq_observed() { return 0; }\nmt_confirm_after_start; echo "rc=$?"\n' + calls,
+              0, must=['nfqueue', 'calls=1'],
+              absent=['MT_LISTENER_MISSING', 'DNS proxy port 3553 is not listening'])
+        check('confirm: auto mode with DNSQ rules treats nfqueue as effective',
+              prelude_auto + 'mt_wait_runtime() { return 0; }\nmagitrickle_dnsq_observed() { return 0; }\nmt_confirm_after_start; echo "rc=$?"\n' + calls,
+              0, must=['nfqueue', 'calls=1'],
+              absent=['MT_LISTENER_MISSING', 'DNS proxy port 3553 is not listening'])
+        check('confirm: auto mode without DNSQ or listener is UNKNOWN, not proxy failure',
+              prelude_auto + 'mt_wait_runtime() { return 0; }\nmagitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 1; }\nmt_confirm_after_start; echo "rc=$?"\n' + calls,
+              0, must=['MT_DNS_MODE_UNKNOWN', 'calls=1'],
+              absent=['MT_LISTENER_MISSING'])
+        check('confirm: explicit proxy still requires the listener',
+              prelude_proxy + 'mt_wait_runtime() { return 0; }\nmagitrickle_dns_listening() { return 1; }\nmt_confirm_after_start; echo "rc=$?"\n' + calls,
+              0, must=['MT_LISTENER_MISSING', 'calls=1'],
+              absent=['installed and started (magitrickled running, DNS listener'])
+
+        cfg_proxy_remap = lab / 'config-proxy-remap.yaml'
+        cfg_proxy_remap.write_text(
+            'app:\n'
+            '  dnsProxy:\n'
+            '    mode: proxy\n'
+            '    host:\n'
+            '      port: 3553\n'
+            '    disableRemap53: true\n')
+        prelude_proxy_remap = prelude + 'MT_CFG_PATH=%s\n' % cfg_proxy_remap
+
+        check('confirm: disableRemap53=true uses the listener and does not expect DNAT',
+              prelude_proxy_remap + 'mt_wait_runtime() { return 0; }\nmagitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 0; }\nmt_confirm_after_start; echo "rc=$?"\n' + calls,
+              0, must=['disableRemap53=true', 'DNS listener on port 3553 confirmed', 'calls=1'],
+              absent=['bypassing', 'MT_LISTENER_MISSING'])
+        check('confirm: disableRemap53=true with listener down warns about the listener, not DNAT',
+              prelude_proxy_remap + 'mt_wait_runtime() { return 0; }\nmagitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 1; }\nmt_confirm_after_start; echo "rc=$?"\n' + calls,
+              0, must=['MT_LISTENER_MISSING', 'DNAT is intentionally off', 'calls=1'],
+              absent=['bypassing'])
+        check('confirm: configured nfqueue with incomplete DNSQ evidence is not confirmed',
+              prelude_nfq + 'mt_wait_runtime() { return 0; }\nmagitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 1; }\nmt_confirm_after_start; echo "rc=$?"\n' + calls,
+              0, must=['MT_DNSQ_INCOMPLETE', 'calls=1'],
+              absent=['observed complete', 'installed and started (magitrickled running; configured nfqueue; observed complete'])
+
+        # KAS1811-04A: final checkpoint behavior, directly exercising the
+        # helper called by the final self-check. check_* are stubbed exactly
+        # like the installer's final checkpoint would call them.
+        cfg_legacy = lab / 'config-legacy-082.yaml'
+        cfg_legacy.write_text('app:\n  dnsProxy:\n    host:\n      port: 3553\n')
+        # The real final checkpoint is called directly under install.sh's set -e.
+        final_prelude = 'set -e\n' + base + (
+            'check_ok() { echo "[ok] $1"; }\n'
+            'check_warn() { echo "[WARN] $1"; }\n'
+            'check_info() { echo "[info] $1"; }\n'
+            'iptables() { return 0; }\n')
+        final_nfq = final_prelude + 'MT_CFG_PATH=%s\n' % cfg_nfq
+        final_auto = final_prelude + 'MT_CFG_PATH=%s\n' % cfg_auto
+        final_proxy = final_prelude + 'MT_CFG_PATH=%s\n' % cfg_proxy
+        final_proxy_remap = final_prelude + 'MT_CFG_PATH=%s\n' % cfg_proxy_remap
+        final_legacy = final_prelude + 'MT_PKG_VER=0.8.2-2\nMT_CFG_PATH=%s\n' % cfg_legacy
+
+        # Direct calls, not if/|| contexts that suppress errexit inside a
+        # function. Preserve all three probe states and reach the next step.
+        for nfq_rc in (0, 1, 2):
+            for listener_rc in (0, 1, 2):
+                check('final observe under errexit: nfqueue=%d listener=%d' %
+                      (nfq_rc, listener_rc),
+                      final_auto +
+                      'magitrickle_dnsq_observed() { return %d; }\n' % nfq_rc +
+                      'magitrickle_dns_listening() { return %d; }\n' % listener_rc +
+                      'magitrickle_dns_config\nmagitrickle_dns_observe\n'
+                      'printf "RC=%s/%s DONE\\n" "$MT_DNS_NFQ_RC" "$MT_DNS_LISTENER_RC"\n',
+                      0, must=['RC=%d/%d DONE' % (nfq_rc, listener_rc)])
+
+        check('final: explicit nfqueue never requires the absent listener',
+              final_nfq + 'magitrickle_dnsq_observed() { return 0; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['[ok]', 'nfqueue'],
+              absent=['MT_LISTENER_MISSING', 'DNS listener'])
+        check('final: auto observes nfqueue without a listener',
+              final_auto + 'magitrickle_dnsq_observed() { return 0; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['[ok]', 'observed nfqueue'],
+              absent=['MT_LISTENER_MISSING'])
+        check('final: auto with neither NFQUEUE nor listener stays UNCONFIRMED, not listener failure',
+              final_auto + 'magitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['MT_DNS_MODE_UNCONFIRMED'],
+              absent=['MT_LISTENER_MISSING'])
+        check('final: proxy listener confirmed',
+              final_proxy + 'magitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 0; }\nmt_final_dns_check\n',
+              0, must=['[ok]', 'DNS listener on port 3553 confirmed'])
+        check('final: proxy listener missing still warns',
+              final_proxy + 'magitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['MT_LISTENER_MISSING', 'configured proxy'],
+              absent=['[ok]'])
+        check('final: MagiTrickle 0.8.x proxy missing listener remains compatible',
+              final_legacy + 'magitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['MT_LISTENER_MISSING', 'configured proxy'])
+        check('final: MagiTrickle 0.8.x proxy listener confirmed',
+              final_legacy + 'magitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 0; }\nmt_final_dns_check\n',
+              0, must=['[ok]', 'DNS listener on port 3553 confirmed'])
+        check('final: disableRemap53 missing listener warns without demanding DNAT',
+              final_proxy_remap + 'magitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['MT_LISTENER_MISSING', 'DNAT is intentionally off'],
+              absent=['port-53 DNAT observed'])
+        check('final: disableRemap53 listener confirmed',
+              final_proxy_remap + 'magitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 0; }\nmt_final_dns_check\n',
+              0, must=['[ok]', 'DNS listener on port 3553 confirmed', 'disableRemap53=true'])
+        check('final: configured nfqueue incomplete is not a listener failure',
+              final_nfq + 'magitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['MT_DNSQ_INCOMPLETE'],
+              absent=['MT_LISTENER_MISSING'])
+        check('final: auto UNKNOWN is reported as UNKNOWN, not listener failure',
+              final_auto + 'iptables() { return 1; }\nmagitrickle_dnsq_observed() { return 2; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['MT_DNS_MODE_UNKNOWN'],
+              absent=['MT_LISTENER_MISSING'])
+        check('final: explicit nfqueue unreadable rules stay informative, not listener failure',
+              final_nfq + 'iptables() { return 1; }\nmagitrickle_dnsq_observed() { return 2; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['check unavailable', 'effective mode not confirmed'],
+              absent=['MT_LISTENER_MISSING'])
+        check('final: proxy with unreadable iptables still reports a missing listener',
+              final_proxy + 'iptables() { return 1; }\nmagitrickle_dnsq_observed() { return 2; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['MT_LISTENER_MISSING'],
+              absent=['[ok]'])
+        check('final: proxy DNAT without a listener is confirmed, not warned',
+              final_proxy + 'iptables() { printf \'%s\\n\' \'-A PREROUTING -p udp --dport 53 -j DNAT --to-destination 127.0.0.1:3553\'; }\nmagitrickle_dnsq_observed() { return 1; }\nmagitrickle_dns_listening() { return 1; }\nmt_final_dns_check\n',
+              0, must=['[ok]', 'port-53 DNAT observed'],
+              absent=['MT_LISTENER_MISSING'])
 
     print('PASS %d magitrickle runtime gate checks (%s)' % (
         count, ', '.join(' '.join(s) for s in shells_list)), flush=True)
